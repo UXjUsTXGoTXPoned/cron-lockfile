@@ -1,0 +1,178 @@
+#!/bin/sh
+# cron-lockfile: run a command only when no other run holds the lock.
+# Atomic mkdir locks, dead-PID detection, optional age-based expiry.
+# https://github.com/UXjUsTXGoTXPoned/cron-lockfile  SPDX-License-Identifier: 0BSD
+set -eu
+
+VERSION=0.4.2
+PROG=${0##*/}
+QUIET=0 MAXAGE='' OWNED=0 BREAKING=0 CHILD='' REASON='' TOKEN=''
+
+usage() {
+	cat <<EOF
+Usage: $PROG [OPTIONS] <lockdir> -- <command> [args...]
+
+Run <command> while holding the directory lock <lockdir>. If another
+live process holds the lock, exit 1 without running anything.
+
+Options:
+  -s <seconds>  also break the lock when it is older than <seconds>
+  -q            quiet: exit 0 silently when the lock is already held
+  -v            print the version and exit
+  -h            print this help and exit
+
+A lock whose owner process is gone (same host) is always reclaimed.
+Exit status: the command's own status, 1 if the lock is held,
+2 on usage or setup errors.
+EOF
+}
+
+say() { [ "$QUIET" = 1 ] || printf '%s: %s\n' "$PROG" "$*" >&2; }
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
+slurp() { cat "$1" 2>/dev/null || :; }
+now() { date +%s; }
+alive() { kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1; }
+# True when $1 was last modified more than about a minute ago.
+old() { [ -n "$(find "$1" -prune -mmin +1 2>/dev/null || :)" ]; }
+# True when $1 holds anything we did not put there. Never touch those.
+foreign() {
+	for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+		[ -e "$f" ] || [ -L "$f" ] || continue
+		case ${f##*/} in pid | started | host) ;; *) return 0 ;; esac
+	done
+	return 1
+}
+
+write_info() { # pid goes last: its presence marks a complete lock
+	now >"$LOCKDIR/started" && uname -n >"$LOCKDIR/host" &&
+		echo $$ >"$LOCKDIR/pid"
+}
+
+remove_lock() { # $1: a lock directory we are allowed to delete
+	rm -f "$1/pid" "$1/started" "$1/host" 2>/dev/null || :
+	rmdir "$1" 2>/dev/null || :
+}
+
+# Return 0 if the lock in $1 may be broken. Sets REASON and TOKEN.
+stale() {
+	foreign "$1" && return 1
+	pid=$(slurp "$1/pid") started=$(slurp "$1/started") host=$(slurp "$1/host")
+	TOKEN="$pid:$started:$host"
+	case $pid in '' | *[!0-9]*)
+		old "$1" && REASON='incomplete lock older than a minute' && return 0
+		return 1 ;;
+	esac
+	if [ "$host" = "$(uname -n)" ] && { [ "$pid" = $$ ] || ! alive "$pid"; }; then
+		REASON="owner pid $pid is gone" && return 0
+	fi
+	[ -n "$MAXAGE" ] || return 1
+	case $started in '' | *[!0-9]*) return 1 ;; esac
+	age=$(($(now) - started))
+	[ "$age" -gt "$MAXAGE" ] && REASON="lock is ${age}s old, limit ${MAXAGE}s" && return 0
+	return 1
+}
+
+# Breakers take a second mkdir mutex, re-check under it, then move the
+# stale lock aside with an atomic rename and confirm what they moved.
+break_lock() {
+	b=$LOCKDIR.break g=$LOCKDIR.stale.$$
+	if ! mkdir "$b" 2>/dev/null; then # expire a mutex left by kill -9
+		old "$b" && rmdir "$b" 2>/dev/null && mkdir "$b" 2>/dev/null || return 1
+	fi
+	BREAKING=1
+	remove_lock "$g" # leftovers from a crashed run with our PID
+	if [ ! -e "$g" ] && stale "$LOCKDIR" && mv "$LOCKDIR" "$g" 2>/dev/null; then
+		moved="$(slurp "$g/pid"):$(slurp "$g/started"):$(slurp "$g/host")"
+		if [ "$moved" = "$TOKEN" ]; then
+			say "removed stale lock $LOCKDIR ($REASON)"
+		elif mkdir "$LOCKDIR" 2>/dev/null; then # changed hands: put it back
+			for f in started host pid; do
+				[ ! -f "$g/$f" ] || cp "$g/$f" "$LOCKDIR/$f"
+			done
+		fi
+		remove_lock "$g"
+	fi
+	rmdir "$b" 2>/dev/null || :
+	BREAKING=0
+}
+
+acquire() {
+	for _ in 1 2 3; do
+		if mkdir "$LOCKDIR" 2>/dev/null; then
+			write_info || { remove_lock "$LOCKDIR"; die "cannot write to $LOCKDIR"; }
+			OWNED=1 && return 0
+		fi
+		[ -d "$LOCKDIR" ] || continue # vanished, or parent is missing
+		stale "$LOCKDIR" || return 1
+		break_lock || return 1
+	done
+	[ -d "$LOCKDIR" ] && return 1
+	die "cannot create lock directory: $LOCKDIR"
+}
+
+# shellcheck disable=SC2329 # cleanup and on_signal run from traps
+cleanup() {
+	if [ "$BREAKING" = 1 ]; then
+		remove_lock "$LOCKDIR.stale.$$"
+		rmdir "$LOCKDIR.break" 2>/dev/null || :
+	fi
+	if [ "$OWNED" = 1 ] && [ "$(slurp "$LOCKDIR/pid")" = $$ ]; then
+		remove_lock "$LOCKDIR"
+	fi
+}
+
+# shellcheck disable=SC2329
+on_signal() { # forward to the command, wait for it, then release
+	trap '' HUP INT TERM
+	if [ -n "$CHILD" ]; then
+		kill -TERM "$CHILD" 2>/dev/null || :
+		wait "$CHILD" 2>/dev/null || :
+	fi
+	exit $((128 + $1))
+}
+
+case ${1-} in
+--help) usage && exit 0 ;;
+--version) echo "cron-lockfile $VERSION" && exit 0 ;;
+esac
+while getopts ':s:qvh' opt; do
+	case $opt in
+	s) case $OPTARG in '' | 0* | *[!0-9]*) die "-s needs a positive whole number of seconds" ;; esac
+	   MAXAGE=$OPTARG ;;
+	q) QUIET=1 ;;
+	v) echo "cron-lockfile $VERSION" && exit 0 ;;
+	h) usage && exit 0 ;;
+	:) die "option -$OPTARG needs an argument" ;;
+	*) die "unknown option -$OPTARG (try -h)" ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] || { usage >&2; exit 2; }
+LOCKDIR=${1%/}
+shift
+[ -n "$LOCKDIR" ] || die "refusing to use / as a lock directory"
+[ "${1-}" != -- ] || shift
+[ $# -gt 0 ] || die "no command given (usage: $PROG <lockdir> -- <command>)"
+
+trap cleanup EXIT
+trap 'on_signal 1' HUP
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+
+if ! acquire; then
+	[ "$QUIET" = 1 ] && exit 0
+	owner=$(slurp "$LOCKDIR/pid")
+	say "lock is held${owner:+ by pid $owner}, not running: $LOCKDIR"
+	exit 1
+fi
+
+# Run in the background so signals reach us during `wait`. Keep stdin:
+# async commands otherwise get /dev/null in a non-interactive shell.
+exec 3<&0
+"$@" <&3 3<&- &
+CHILD=$!
+exec 3<&-
+status=0
+wait "$CHILD" || status=$?
+CHILD=''
+exit "$status"
